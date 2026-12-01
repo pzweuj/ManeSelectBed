@@ -9,10 +9,14 @@ import requests
 from urllib import request
 from bs4 import BeautifulSoup
 import gzip
-from collections import defaultdict
+from collections import Counter, defaultdict
 import csv
 import pandas as pd
 import argparse
+from itertools import groupby
+from operator import itemgetter
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 # 检索网站获取最新的转录本
 # https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/latest_release
@@ -146,41 +150,46 @@ def gencode_gtf_extract(gencode_gtf, transcript, exon_output, cds_output, utr5_o
 
         # 标题抬头
         header = "#chrom\tstart\tend\tlocation\tsymbol\trefseq\tensembl\tstrand\n"
-        exon_output_open.write(header)
-        cds_output_open.write(header)
-        utr5_output_open.write(header)
-        utr3_output_open.write(header)
+        outputs = {
+            "exon": exon_output_open,
+            "CDS": cds_output_open,
+            "five_prime_UTR": utr5_output_open,
+            "three_prime_UTR": utr3_output_open,
+        }
+        for output in outputs.values():
+            output.write(header)
 
         # 遍历 GTF 文件
         with gzip.open(gencode_gtf, "rt") as f:
             for line in f:
                 if line.startswith("#"):
                     continue
-                lines = line.rstrip("\n").split("\t")
-                chrom = lines[0]
-                start = lines[3]
-                end = lines[4]
-                strand = lines[6]
-                info_dict = {k: v for k, v in (info.split("=") for info in lines[8].split(";") if "=" in info)}
-                ensembl = info_dict.get("Parent", ".")
-                refseq = transcript_dict.get(ensembl.split(".")[0], ".")
-                gene_name = info_dict.get("gene_name", ".")
-                exon_location = info_dict.get("exon_number", ".")
-
-                # 跳过找不到的信息
-                if gene_name == "." or ensembl == "." or refseq == ".":
+                lines = line.rstrip("\n").split("\t", 8)
+                output = outputs.get(lines[2])
+                if output is None:
                     continue
 
-                # 根据特征类型写入相应的文件
+                # 先筛选 Parent，避免为非 MANE 转录本解析全部属性。
+                attributes = lines[8]
+                _, delimiter, parent = attributes.rpartition(";Parent=")
+                if not delimiter:
+                    if not attributes.startswith("Parent="):
+                        continue
+                    parent = attributes[len("Parent="):]
+                ensembl = parent.split(";", 1)[0]
+                refseq = transcript_dict.get(ensembl.split(".", 1)[0])
+                if refseq in (None, "."):
+                    continue
+
+                info_dict = dict(info.split("=", 1) for info in attributes.split(";") if "=" in info)
+                gene_name = info_dict.get("gene_name", ".")
+                exon_location = info_dict.get("exon_number", ".")
+                if gene_name == ".":
+                    continue
+
+                chrom, _, _, start, end, _, strand, _, _ = lines
                 output_line = "\t".join([chrom, start, end, exon_location, gene_name, refseq, ensembl, strand]) + "\n"
-                if lines[2] == "exon":
-                    exon_output_open.write(output_line)
-                elif lines[2] == "CDS":
-                    cds_output_open.write(output_line)
-                elif lines[2] == "five_prime_UTR":
-                    utr5_output_open.write(output_line)
-                elif lines[2] == "three_prime_UTR":
-                    utr3_output_open.write(output_line)
+                output.write(output_line)
 
 # 内含子bed生成
 def create_intron_bed(exon_bed_file, intron_bed_file):
@@ -255,21 +264,13 @@ def all_bed_create(input_gtf, transcript, output_dir, basename):
 def read_bed(file_path):
     return pd.read_csv(file_path, sep='\t', header=0)
 
-# 检查两个区间是否有交集
-def has_overlap(row1, row2):
-    if row1['end'] >= row2['start']:
-        return True
-    return False
-
 # 寻找存在交集的行
 def find_overlapping_rows(bed_df):
-    overlapping_pairs = []
-    for i in range(len(bed_df)):
-        j = i + 1
-        if j < len(bed_df):
-            if bed_df.iloc[i]['#chrom'] == bed_df.iloc[j]['#chrom'] and has_overlap(bed_df.iloc[i], bed_df.iloc[j]):
-                overlapping_pairs.append((i, j))
-    return overlapping_pairs
+    chroms = bed_df['#chrom'].to_numpy()
+    starts = bed_df['start'].to_numpy()
+    ends = bed_df['end'].to_numpy()
+    overlaps = (chroms[:-1] == chroms[1:]) & (ends[:-1] >= starts[1:])
+    return [(i, i + 1) for i in overlaps.nonzero()[0].tolist()]
 
 # bed文件修正，如果chrom、start、end完全一致，此时保留refseq转录本编号值靠前的
 def deduplicate_bed(df):
@@ -305,9 +306,6 @@ def deduplicate_bed(df):
     removed_df = df[~df.index.isin(deduplicated_df.index)]
     removed_transcripts = removed_df['refseq'].tolist()
 
-    # 删除临时列
-    deduplicated_df = deduplicated_df.drop(columns=['transcript_number'])
-
     # 从整个DataFrame中去除被去除的转录本
     final_df = df[~df['refseq'].isin(removed_transcripts)]
     final_df = final_df.drop(columns=['transcript_number'])
@@ -327,19 +325,14 @@ def correct_start_end(df, cds_df):
     返回:
     pd.DataFrame: 校正后的DataFrame。
     """
-    # 创建一个字典，用于存储cds_df中的gene和location对应的start和end
-    correction_dict = cds_df.set_index(['symbol', 'location'])[['start', 'end']].to_dict(orient='index')
-
-    # 定义一个函数来校正start和end
-    def correct_row(row):
-        key = (row['symbol'], row['location'])
-        if key in correction_dict:
-            row['start'] = correction_dict[key]['start']
-            row['end'] = correction_dict[key]['end']
-        return row
-
-    # 应用校正函数
-    corrected_df = df.apply(correct_row, axis=1)
+    keys = ['symbol', 'location']
+    coordinates = ['start', 'end']
+    cds_coordinates = cds_df.set_index(keys, verify_integrity=True)[coordinates]
+    exon_keys = pd.MultiIndex.from_frame(df[keys])
+    matches = cds_coordinates.index.get_indexer(exon_keys)
+    matched = (matches >= 0) & df[keys].notna().all(axis=1).to_numpy()
+    corrected_df = df.copy()
+    corrected_df.loc[matched, coordinates] = cds_coordinates.to_numpy()[matches[matched]]
     
     # 自定义排序规则
     def chromosome_key(chrom):
@@ -439,12 +432,97 @@ def correct_pipe(exon_bed, cds_bed, output_bed):
     correct_df = correct_df.drop(columns=["origin_num"])
     correct_df.to_csv(output_bed, sep="\t", header=True, index=False)
 
+
+def read_legacy_intervals(path):
+    with open(path, encoding='utf-8', newline='') as bed_file:
+        reader = csv.reader(bed_file, delimiter='\t')
+        next(reader)
+        for chrom, start, end, location, symbol, refseq, ensembl, strand in reader:
+            # The source tables use 1-based closed coordinates from GFF3.
+            start, end = int(start) - 1, int(end)
+            if not 0 <= start < end:
+                raise ValueError(f'{path}:{reader.line_num}: invalid interval {chrom}:{start}-{end}')
+            yield chrom, start, end, location, symbol, refseq, ensembl, strand
+
+
+def overlap_exons(exon_path):
+    for chrom, start, end, location, symbol, refseq, ensembl, strand in read_legacy_intervals(exon_path):
+        yield chrom, start, end, '|'.join((symbol, refseq, ensembl, location)), 0, strand
+
+
+def overlap_cds_targets(cds_path):
+    # Generated source tables group all records for a chromosome together.
+    seen_chromosomes = set()
+    for chrom, intervals in groupby(read_legacy_intervals(cds_path), key=itemgetter(0)):
+        if chrom in seen_chromosomes:
+            raise ValueError(f'{cds_path}: non-contiguous records for {chrom}')
+        seen_chromosomes.add(chrom)
+        events = []
+        for _, start, end, _, symbol, *_ in intervals:
+            events.extend(((start, symbol, 1), (end, symbol, -1)))
+        events.sort(key=itemgetter(0))
+
+        active = Counter()
+        previous = events[0][0]
+        pending = None
+        for position, changes in groupby(events, key=itemgetter(0)):
+            if active:
+                genes = ','.join(sorted(active))
+                if pending and pending[2] == previous and pending[3] == genes:
+                    pending = (chrom, pending[1], position, genes)
+                else:
+                    if pending:
+                        yield pending
+                    pending = (chrom, previous, position, genes)
+
+            # Apply changes together so touching intervals never create false overlaps.
+            for _, symbol, delta in changes:
+                active[symbol] += delta
+                if active[symbol] == 0:
+                    del active[symbol]
+            previous = position
+        if pending:
+            yield pending
+
+
+def write_bed_rows(path, rows):
+    bed_file = NamedTemporaryFile(mode='w', encoding='utf-8', newline='', dir=path.parent, delete=False)
+    temporary_path = Path(bed_file.name)
+    try:
+        with bed_file:
+            csv.writer(bed_file, delimiter='\t', lineterminator='\n').writerows(rows)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def generate_derived_beds(assembly):
+    output_dir = Path(assembly)
+    basename = f'Gencode.{assembly}'
+    exons = output_dir / f'{basename}.exon.bed'
+    cds = output_dir / f'{basename}.cds.bed'
+    corrected = output_dir / f'{basename}.exon.cor.bed'
+    correct_pipe(exons, cds, corrected)
+    create_cnvkit_target_bed(corrected, output_dir / f'{basename}.cnvkit.target.bed')
+    write_bed_rows(output_dir / f'{basename}.exon.overlap.bed', overlap_exons(exons))
+    write_bed_rows(output_dir / f'{basename}.cnvkit.overlap.target.bed', overlap_cds_targets(cds))
+
+
 # 全流程
 def main():
     # 解析命令行参数
     parser = argparse.ArgumentParser(description='生成MANE Select转录本BED文件')
     parser.add_argument('--force', action='store_true', help='强制运行，忽略版本检查')
+    parser.add_argument('--from-bed', action='store_true', help='直接读取本地 exon/CDS 文件，跳过下载和版本检查')
     args = parser.parse_args()
+
+    assemblies = ('GRCh37', 'GRCh38')
+    if args.from_bed:
+        if args.force:
+            parser.error('--from-bed 不能和 --force 一起使用')
+        for assembly in assemblies:
+            generate_derived_beds(assembly)
+        return
 
     # 检查当前版本
     gencode_version = get_gencode_version()
@@ -486,15 +564,17 @@ def main():
         # 制作新的转录本对照表
         mane_select_match_refseq_ensembl("database/ncbi.GRCh38.gff.gz", "transcript.txt")
 
-        # GRCh37
-        all_bed_create("database/gencode.GRCh37.annotation.gff3.gz", "transcript.txt", "GRCh37", "GRCh37")
-        correct_pipe("GRCh37/Gencode.GRCh37.exon.bed", "GRCh37/Gencode.GRCh37.cds.bed", "GRCh37/Gencode.GRCh37.exon.cor.bed")
-        create_cnvkit_target_bed("GRCh37/Gencode.GRCh37.exon.cor.bed", "GRCh37/Gencode.GRCh37.cnvkit.target.bed")
-
-        # GRCh38
-        all_bed_create("database/gencode.GRCh38.annotation.gff3.gz", "transcript.txt", "GRCh38", "GRCh38")
-        correct_pipe("GRCh38/Gencode.GRCh38.exon.bed", "GRCh38/Gencode.GRCh38.cds.bed", "GRCh38/Gencode.GRCh38.exon.cor.bed")
-        create_cnvkit_target_bed("GRCh38/Gencode.GRCh38.exon.cor.bed", "GRCh38/Gencode.GRCh38.cnvkit.target.bed")
+        for assembly in assemblies:
+            all_bed_create(f'database/gencode.{assembly}.annotation.gff3.gz', 'transcript.txt', assembly, assembly)
+            generate_derived_beds(assembly)
+    elif any(
+        not Path(assembly, f'Gencode.{assembly}.{kind}.bed').is_file()
+        for assembly in assemblies
+        for kind in ('exon.cor', 'cnvkit.target', 'exon.overlap', 'cnvkit.overlap.target')
+    ):
+        print('[Info] 使用本地 exon/CDS 文件补齐派生 BED')
+        for assembly in assemblies:
+            generate_derived_beds(assembly)
     else:
         print("[Info] 无新版本，跳过生成。使用 --force 参数强制运行。")
 
